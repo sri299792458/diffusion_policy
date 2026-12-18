@@ -38,6 +38,18 @@ same action timing, the same stuck-detection macro and keys. Differences, each r
     policy step logs the time its target was sent (command_time) to align the two. For checking a simulator's arm model
     in the regime the policy uses; RealEnv itself keeps only the last 30 controller samples.
 
+--policy supermimic --checkpoint <model.pt | exported .npz> runs a SuperMimic policy instead (thunder_state_policy/
+supermimic.py; README_ur5e.md, "SuperMimic state policy on Thunder"). Everything above stays the same except:
+  - Observation: 175 numbers (no arm joints, no wrist pose in base_link; world up in the wrist frame and the wrist height
+    above the table top instead), built from the same robot, gripper and cube readings plus the manifest's table height.
+  - Arm action: pose delta in the wrist's own frame, scale (0.02, 0.02, 0.02, 0.02, 0.02, 0.2). These policies command
+    targets far beyond the controller's error clip (0.05 m / 0.3 rad), which shapes the motion as in training. So when
+    the policy loop ends for any reason, the current wrist pose is sent as the target.
+  - Gripper: a Robotiq position request every step (continuous map) instead of open / close; holding and the grasp hold
+    are decided from the request (supermimic.HoldingTracker, supermimic.GraspHold).
+  - The log marks steps where a wrist joint is outside +-180 deg (the simulated wrists stop there, the real ones do
+    not), and the episode ends if any arm joint comes within 10 deg of +-360 deg.
+
 Policy in control: keep the hardware emergency stop at hand.
 Keys (OpenCV window "Policy Control"): S stop the episode, R move to the start pose and start a new episode,
 G open the gripper for 5 steps, Q quit.
@@ -80,6 +92,7 @@ from diffusion_policy.real_world.ur5e_kinematics import get_ee_pose, quat_to_axi
 from diffusion_policy.real_world.thunder_state_policy import frames as F
 from diffusion_policy.real_world.thunder_state_policy import obs as O
 from diffusion_policy.real_world.thunder_state_policy import r214 as R
+from diffusion_policy.real_world.thunder_state_policy import supermimic as SM
 
 OBS_KEY_MAP = dict(DEFAULT_OBS_KEY_MAP, ActualQd='arm_joint_vel', gripper_position='gripper_position',
                    gripper_object_status='gripper_object_status', gripper_state_timestamp='gripper_state_timestamp')
@@ -185,13 +198,28 @@ class CubeDetectionThread:
               help='any_face_up: the carried cube may end on any face (its faces are relabelled so the face on top is '
                    '+Z, also after it lands on another face). tag_face_up: it keeps the faces its tags define, as in '
                    'training, whose goal is its tag +Z face up, so the policy turns it over when that face is not up.')
+@click.option('--policy', 'policy_kind', default='r214', type=click.Choice(['r214', 'supermimic']),
+              help='Policy interface: r214 (the packaged R214 PPO policy) or supermimic (needs --checkpoint).')
+@click.option('--checkpoint', default=None,
+              help='SuperMimic policy: a training checkpoint (.pt, read with torch) or a supermimic.export_policy .npz.')
 def main(output, robot_ip, camera_transform, camera_transform_frame, l515_serial, resolution, init_joints,
-         max_duration, frequency, gripper_speed, grasp_hold_s, stack_stop_mm, high_rate_log, any_face_up):
+         max_duration, frequency, gripper_speed, grasp_hold_s, stack_stop_mm, high_rate_log, any_face_up,
+         policy_kind, checkpoint):
     import aprilcube
     m = R.load_manifest()
-    act = R.load_policy(m)
     gmap = R.GripperMap(m)
-    scale = np.asarray(m['training']['arm_action_scale'], dtype=float)
+    sm = None                                               # the SuperMimic policy, when that interface is selected
+    if policy_kind == 'supermimic':
+        if not checkpoint:
+            raise click.UsageError('--policy supermimic needs --checkpoint')
+        sm = SM.load_policy(checkpoint)
+        act, scale = sm, sm.scale
+        gripper_command = SM.GripperCommand(gmap, sm.gripper_open_rad, sm.gripper_closed_rad, sm.gripper_mode)
+    else:
+        if checkpoint:
+            raise click.UsageError('--checkpoint is only used with --policy supermimic')
+        act = R.load_policy(m)
+        scale = np.asarray(m['training']['arm_action_scale'], dtype=float)
     calibration = R.load_calibration()
     install_kinematics_calibration(calibration)              # this process's get_ee_pose
     T_base_camera = F.load_camera_transform(camera_transform, camera_transform_frame)
@@ -200,7 +228,15 @@ def main(output, robot_ip, camera_transform, camera_transform_frame, l515_serial
     width, height = (int(v) for v in resolution.split('x'))
     l515 = l515_color_intrinsics(l515_serial, width, height)
     dist_coeffs = np.asarray(l515.coeffs[:5], dtype=float)
-    print(f"R214 action scale: {scale}")
+    if sm is None:
+        print(f"R214 action scale: {scale}")
+    else:
+        if not np.allclose(sm.up, up):
+            raise RuntimeError(f"checkpoint world up in base_link {sm.up} differs from the scene's {up}")
+        if abs(frequency - 1 / SM.POLICY_DT) > 1e-6:
+            raise click.UsageError(f"SuperMimic policies run at {1 / SM.POLICY_DT:g} Hz, not {frequency:g}")
+        print(f"SuperMimic policy {sm.source.get('checkpoint')} (iteration {sm.source.get('iteration')}): wrist-frame "
+              f"action scale {scale}, gripper {sm.gripper_mode}, table top {table_height:+.4f} m along up")
     print(f"L515 color {width}x{height}: {l515.model}, distortion {np.round(dist_coeffs, 4).tolist()}")
 
     output = pathlib.Path(output)
@@ -253,6 +289,9 @@ def main(output, robot_ip, camera_transform, camera_transform_frame, l515_serial
             if not np.allclose([K[0, 0], K[1, 1], K[0, 2], K[1, 2]], [l515.fx, l515.fy, l515.ppx, l515.ppy], atol=0.5):
                 raise RuntimeError(f"RealEnv camera intrinsics {K} differ from the L515 {width}x{height} profile")
             intrinsics = {'fx': K[0, 0], 'fy': K[1, 1], 'cx': K[0, 2], 'cy': K[1, 2]}
+            if sm is not None and (env.robot.osc_error_delta_pos, env.robot.osc_error_delta_rot) != SM.POSE_ERROR_CLIP:
+                raise RuntimeError(f"controller pose-error clip ({env.robot.osc_error_delta_pos}, "
+                                   f"{env.robot.osc_error_delta_rot}) differs from training's {SM.POSE_ERROR_CLIP}")
             pkg = R.PKG
             detectors = {name: aprilcube.detector(str(pkg / m['cubes'][f'{name}_detector']), intrinsics,
                                                   dist_coeffs=dist_coeffs)
@@ -262,7 +301,8 @@ def main(output, robot_ip, camera_transform, camera_transform_frame, l515_serial
                 l515_serial=l515_serial, resolution=[width, height], camera_matrix=K.tolist(),
                 dist_coeffs=dist_coeffs.tolist(), camera_transform=str(camera_transform),
                 camera_transform_frame=camera_transform_frame, T_base_camera=T_base_camera.tolist(),
-                frequency=frequency, action_scale=scale.tolist(), policy_sha256=m['policy']['sha256'],
+                frequency=frequency, action_scale=scale.tolist(),
+                policy_sha256=m['policy']['sha256'] if sm is None else sm.source.get('sha256'),
                 gripper=dict(speed=gripper_speed, force=0), grasp_hold_s=grasp_hold_s, any_face_up=any_face_up,
                 stack_stop_mm=stack_stop_mm, high_rate_log_dir=None if high_rate_dir is None else str(high_rate_dir),
                 start_joints=R.START_JOINTS, init_joints=init_joints, max_duration=max_duration,
@@ -270,12 +310,25 @@ def main(output, robot_ip, camera_transform, camera_transform_frame, l515_serial
                                 error_clip_pos_m=env.robot.osc_error_delta_pos,
                                 error_clip_rot_rad=env.robot.osc_error_delta_rot),
                 code=code_version())
+            if sm is not None:
+                run_meta.update(policy='supermimic', policy_source=sm.source, action_frame='wrist_3_link',
+                                gripper_mode=sm.gripper_mode, table_height=table_height, world_up=up.tolist())
             print('Ready!')
 
             def current_pose_action(close):
                 q = env.get_obs()['arm_joint_pos'][-1]
                 pos, quat = get_ee_pose(q)
                 return np.concatenate([pos, quat_to_axis_angle(quat), [-1.0 if close else 1.0]])[None]
+
+            def hold_current_pose(request):
+                """SuperMimic targets can be far from the wrist (the controller's error clip limits the pull): when the
+                policy loop stops, the last target must not stay active. Sent straight to the controller."""
+                try:
+                    pos, quat = get_ee_pose(np.array(env.robot.get_state()['ActualQ'], dtype=float))
+                    env.robot.cartesian_osc_control(target_pos=pos, target_quat=quat, close_gripper=bool(request > 127),
+                                                    gripper_position=request)
+                except Exception as exc:
+                    print(f"Could not send the hold pose: {type(exc).__name__}: {exc}")
 
             while True:
                 # numbered like RealEnv's replay buffer and videos, which continue across runs into the same directory
@@ -315,10 +368,16 @@ def main(output, robot_ip, camera_transform, camera_transform_frame, l515_serial
                 detection_thread = CubeDetectionThread(env, estimator).start()
 
                 # ========== policy control loop (as eval_real_robot.py) ==========
-                history = O.ObservationHistory()
+                history = O.ObservationHistory() if sm is None else SM.ObservationHistory()
                 last_action = np.zeros(7)
                 closed_cmd = True
-                grasp_hold = R.GraspHold(grasp_hold_s, gmap.real[-1], closed=True)
+                if sm is None:
+                    grasp_hold = R.GraspHold(grasp_hold_s, gmap.real[-1], closed=True)
+                else:
+                    grasp_hold = SM.GraspHold(grasp_hold_s, gripper_command, closed=True)
+                    holding_tracker = SM.HoldingTracker(gmap)
+                    gripper_request = 255                         # the episode setup above closed the gripper
+                    warned_wrist_range = False
                 gripper_open_steps_remaining = 0
                 GRIPPER_OPEN_DURATION = 5
                 STUCK_WINDOW_S = 2.0
@@ -350,7 +409,20 @@ def main(output, robot_ip, camera_transform, camera_transform_frame, l515_serial
                         W = F.pos_quat_to_matrix(wpos, wquat)
                         gpos = float(obs['gripper_position'][-1])
                         gobj = int(obs['gripper_object_status'][-1])
-                        holding = gmap.holding(gpos, gobj, closed_cmd)
+                        if sm is None:
+                            holding = gmap.holding(gpos, gobj, closed_cmd)
+                        else:
+                            holding = holding_tracker.update(gpos, gobj, gripper_request)
+                            beyond_wrist_range = bool(np.any(np.abs(q[3:]) > SM.TRAINING_WRIST_LIMIT_RAD))
+                            if beyond_wrist_range and not warned_wrist_range:
+                                warned_wrist_range = True
+                                print(f"[wrist range] step {iter_idx}: wrist joints {np.degrees(q[3:]).round(0)} deg are "
+                                      "outside +-180 deg, where the simulated wrists stop")
+                            if np.any(np.abs(q) > SM.JOINT_STOP_RAD):
+                                meta['joint_stop'] = dict(t=float(obs_timestamps[-1]), q=q.tolist())
+                                print(f"Arm joints {np.degrees(q).round(0)} deg: within 10 deg of +-360 deg; ending the "
+                                      "episode")
+                                break
                         detection_thread.holding = holding
                         detections, detection_time, detection_wrist = detection_thread.latest()
                         cubes, info = estimator.poses(detections, detection_time, detection_wrist, W,
@@ -365,7 +437,11 @@ def main(output, robot_ip, camera_transform, camera_transform_frame, l515_serial
                             print(f"Stacked: the top cube is seen on the bottom cube {stack_offset * 1000:.1f} mm "
                                   f"off-centre with the gripper open for {STACK_STEPS} steps; ending the episode")
                             break
-                        obs_vec = history.push(R.build_frame(last_action, q, gmap.sim_joints(gpos), wpos, wquat, cubes))
+                        if sm is None:
+                            obs_vec = history.push(R.build_frame(last_action, q, gmap.sim_joints(gpos), wpos, wquat, cubes))
+                        else:
+                            obs_vec = history.push(SM.frame_terms(last_action, gmap.sim_joints(gpos), wpos, wquat,
+                                                                  *cubes['insertive'], *cubes['receptive'], up, table_height))
                         action = act(obs_vec)
                         raw_arm_action = action[None, :6]
                         gripper_actions = action[None, 6:7]
@@ -388,9 +464,15 @@ def main(output, robot_ip, camera_transform, camera_transform_frame, l515_serial
 
                         raw_actions = np.concatenate([raw_arm_action, gripper_actions], axis=1)
                         # Cartesian OSC: scale delta, compute absolute target from the observed pose
-                        tgt_pos, tgt_quat = apply_delta_pose(wpos, wquat, (raw_arm_action * scale)[0])
-                        # Robotiq is slower than R214's sim gripper: hold the arm at the close pose until contact
-                        hold = grasp_hold.update(bool(gripper_actions[0, 0] < 0), gpos, gobj, time.monotonic(), wpos, wquat)
+                        if sm is None:
+                            tgt_pos, tgt_quat = apply_delta_pose(wpos, wquat, (raw_arm_action * scale)[0])
+                            # Robotiq is slower than R214's sim gripper: hold the arm at the close pose until contact
+                            hold = grasp_hold.update(bool(gripper_actions[0, 0] < 0), gpos, gobj, time.monotonic(), wpos, wquat)
+                        else:
+                            # wrist-frame delta; the gripper action becomes a Robotiq position request
+                            tgt_pos, tgt_quat = SM.wrist_frame_target(wpos, wquat, (raw_arm_action * scale)[0])
+                            finger_target, gripper_request = gripper_command.request(gripper_actions[0, 0])
+                            hold = grasp_hold.update(gripper_request, gpos, gobj, time.monotonic(), wpos, wquat)
                         if hold is not None:
                             tgt_pos, tgt_quat = hold
                         if grasp_hold.ended:
@@ -406,8 +488,13 @@ def main(output, robot_ip, camera_transform, camera_transform_frame, l515_serial
                             next_step_idx = int(np.ceil((curr_time - eval_t_start) / dt))
                             action_timestamps = np.array([eval_t_start + next_step_idx * dt])
                         command_time = time.time()
-                        env.exec_actions(actions=target_actions, timestamps=action_timestamps, obs_actions=raw_actions)
-                        closed_cmd = bool(gripper_actions[0, 0] < 0)
+                        if sm is None:
+                            env.exec_actions(actions=target_actions, timestamps=action_timestamps, obs_actions=raw_actions)
+                            closed_cmd = bool(gripper_actions[0, 0] < 0)
+                        else:
+                            env.exec_actions(actions=target_actions, timestamps=action_timestamps, obs_actions=raw_actions,
+                                             gripper_positions=np.array([gripper_request], dtype=float))
+                            closed_cmd = gripper_command.grips_cube(gripper_request)
                         last_action = raw_actions[0].copy()       # what the arm/gripper were asked to do (as in sim)
 
                         log.append(dict(t=float(obs_timestamps[-1]), command_time=command_time, q=q.copy(), qd=np.array(obs['arm_joint_vel'][-1]),
@@ -425,6 +512,9 @@ def main(output, robot_ip, camera_transform, camera_transform_frame, l515_serial
                                         grasp_time=np.nan if estimator.grasp is None else estimator.grasp[1],
                                         stack_offset=np.nan if stack_offset is None else stack_offset,
                                         compute_s=time.monotonic() - t_step))
+                        if sm is not None:
+                            log[-1].update(gripper_request=gripper_request, finger_target=finger_target,
+                                           beyond_wrist_range=beyond_wrist_range)
                         if log[-1]['compute_s'] > dt:
                             print(f"[timing] step {iter_idx} took {log[-1]['compute_s'] * 1000:.0f} ms (> {dt * 1000:.0f} ms)")
 
@@ -449,6 +539,8 @@ def main(output, robot_ip, camera_transform, camera_transform_frame, l515_serial
                     print("Interrupted!")
                     key = 'q'
                 finally:
+                    if sm is not None:
+                        hold_current_pose(gripper_request)
                     detection_thread.stop()
                     env.end_episode()
                     save_log(log_dir / f'episode_{episode:03d}.npz', log, yaw_error, estimator, detection_thread.frames, meta)

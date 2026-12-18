@@ -363,7 +363,8 @@ class RealEnv:
             actions: np.ndarray, 
             timestamps: np.ndarray, 
             stages: Optional[np.ndarray]=None,
-            obs_actions: Optional[np.ndarray]=None):
+            obs_actions: Optional[np.ndarray]=None,
+            gripper_positions: Optional[np.ndarray]=None):
         """
         Execute unified robot actions using OSC torque control.
 
@@ -381,6 +382,8 @@ class RealEnv:
             stages: Optional stage information
             obs_actions: Optional (shape: N x 7). If set, stored in action buffer and
                 accumulators so last_arm_action in obs is pre-scale; actions are still executed.
+            gripper_positions: Optional (shape: N). Robotiq position requests (0 open .. 255 closed) sent
+                instead of the binary open/close command derived from actions[:, 6].
         """
         assert self.is_ready
         if not isinstance(actions, np.ndarray):
@@ -406,24 +409,32 @@ class RealEnv:
         is_new = timestamps > receive_time
         new_arm_actions = arm_actions[is_new]
         new_gripper_actions = gripper_actions[is_new]
+        new_gripper_positions = None
+        if gripper_positions is not None:
+            new_gripper_positions = np.asarray(gripper_positions, dtype=np.float64).reshape(-1)[is_new]
         new_actions = actions[is_new]
         new_timestamps = timestamps[is_new]
         new_stages = stages[is_new]
 
         # Execute actions via OSC
         for i in range(len(new_arm_actions)):
+            gripper_kwargs = {}
+            if new_gripper_positions is not None:
+                gripper_kwargs['gripper_position'] = new_gripper_positions[i]
             if self.action_mode == 'cartesian':
                 target_pos = new_arm_actions[i, :3]
                 target_quat = axis_angle_to_quat(new_arm_actions[i, 3:6])
                 self.robot.cartesian_osc_control(
                     target_pos=target_pos,
                     target_quat=target_quat,
-                    close_gripper=new_gripper_actions[i]
+                    close_gripper=new_gripper_actions[i],
+                    **gripper_kwargs
                 )
             else:
                 self.robot.joint_torque_control(
                     target_joints=new_arm_actions[i],
-                    close_gripper=new_gripper_actions[i]
+                    close_gripper=new_gripper_actions[i],
+                    **gripper_kwargs
                 )
         
         # Store pre-scale (obs_actions) in buffer/accumulators when provided

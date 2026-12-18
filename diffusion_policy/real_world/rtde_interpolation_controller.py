@@ -88,6 +88,114 @@ class GripperStateReader:
         self.thread.join(timeout=1.0)
 
 
+def gripper_position_field(position):
+    """Queue field for a Robotiq position request: NaN stands for 'none, use the binary close_gripper command'."""
+    return np.array([np.nan if position is None else float(position)], dtype=np.float64)
+
+
+def requested_gripper_position(command):
+    """Robotiq position request of a queue command, or None for the binary close_gripper command (field NaN or absent)."""
+    if 'gripper_position' not in command:
+        return None
+    value = float(np.asarray(command['gripper_position']).reshape(-1)[0])
+    return None if np.isnan(value) else value
+
+
+class GripperPositionWriter:
+    """Sends Robotiq position requests from a thread, so that a request changing every policy step never makes the 500 Hz
+    control loop wait on the gripper socket. request() keeps only the newest value; a value equal to the last one sent
+    is not sent again. cancel() drops a waiting request and returns once no send is in flight (used before the control
+    loop sends a binary open / close itself)."""
+
+    def __init__(self, gripper, speed, force):
+        self.gripper, self.speed, self.force = gripper, int(speed), int(force)
+        self.cond = threading.Condition()
+        self.send_lock = threading.Lock()
+        self.target = None
+        self.sent = None
+        self.errors = 0
+        self.running = True
+        self.thread = threading.Thread(target=self._run, name='gripper-position', daemon=True)
+        self.thread.start()
+
+    def request(self, position):
+        position = int(round(min(max(float(position), 0.0), 255.0)))
+        with self.cond:
+            if position != self.target:
+                self.target = position
+                self.cond.notify()
+
+    def cancel(self):
+        with self.cond:
+            self.target = None
+        with self.send_lock:                     # waits for a send in flight; later requests are sent again
+            self.sent = None
+
+    def stop(self):
+        with self.cond:
+            self.running = False
+            self.cond.notify()
+        self.thread.join(timeout=1.0)
+
+    def _run(self):
+        while True:
+            with self.cond:
+                while self.running and (self.target is None or self.target == self.sent):
+                    self.cond.wait()
+                if not self.running:
+                    return
+                self.send_lock.acquire()         # taken with cond held: cancel() cannot come between choosing and sending
+                position = self.target
+            try:
+                self.gripper.move(position, self.speed, self.force)
+                self.sent = position
+            except Exception:                    # socket error: counted; the next changed request is tried again
+                self.errors += 1
+                self.sent = None
+                with self.cond:
+                    if self.target == position:
+                        self.target = None
+            finally:
+                self.send_lock.release()
+
+
+class GripperCommander:
+    """What the control loop sends to the Robotiq, called once per loop with the newest command.
+
+    position None (every caller before the SuperMimic state policy): the binary command, sent from the loop when it
+    changes: closed position on close, open position otherwise. This is the loop's earlier behaviour, call for call.
+    position 0-255: a Robotiq position request, sent by a GripperPositionWriter thread when it changes. A binary command
+    after position requests is always sent."""
+
+    def __init__(self, gripper, speed, force):
+        self.gripper, self.speed, self.force = gripper, speed, force
+        self.state = 'open'                      # last binary command sent; None after a position request
+        self.writer = None
+
+    def update(self, close, position=None):
+        if position is not None:
+            if self.writer is None:
+                self.writer = GripperPositionWriter(self.gripper, self.speed, self.force)
+            self.writer.request(position)
+            self.state = None
+        elif close and self.state != 'closed':
+            self._cancel_requests()
+            self.gripper.move(self.gripper.get_closed_position(), self.speed, self.force)
+            self.state = 'closed'
+        elif not close and self.state != 'open':
+            self._cancel_requests()
+            self.gripper.move(self.gripper.get_open_position(), self.speed, self.force)
+            self.state = 'open'
+
+    def _cancel_requests(self):
+        if self.writer is not None:
+            self.writer.cancel()
+
+    def stop(self):
+        if self.writer is not None:
+            self.writer.stop()
+
+
 class RTDEInterpolationController(mp.Process):
     """
     OSC (Operational Space Control) torque controller for UR robot.
@@ -181,6 +289,7 @@ class RTDEInterpolationController(mp.Process):
             'target_ee_pos': np.zeros((3,), dtype=np.float64),
             'target_ee_quat': np.zeros((4,), dtype=np.float64),
             'close_gripper': np.zeros((1,), dtype=np.bool_),
+            'gripper_position': np.full((1,), np.nan, dtype=np.float64),   # Robotiq request 0-255; NaN: binary command
         }
         input_queue = SharedMemoryQueue.create_from_examples(
             shm_manager=shm_manager,
@@ -236,6 +345,7 @@ class RTDEInterpolationController(mp.Process):
             'target_ee_pos': np.zeros((3,), dtype=np.float64),
             'target_ee_quat': np.zeros((4,), dtype=np.float64),
             'close_gripper': np.zeros((1,), dtype=np.bool_),
+            'gripper_position': np.full((1,), np.nan, dtype=np.float64),
         }
         self.input_queue.put(message)
         if wait:
@@ -261,7 +371,7 @@ class RTDEInterpolationController(mp.Process):
         self.stop()
 
     # ========= command methods ============
-    def joint_torque_control(self, target_joints, close_gripper):
+    def joint_torque_control(self, target_joints, close_gripper, gripper_position=None):
         """
         Send joint target for OSC torque control.
         FK(target_joints) -> desired EE -> OSC torque.
@@ -269,6 +379,7 @@ class RTDEInterpolationController(mp.Process):
         Args:
             target_joints: Array of 6 target joint positions in radians
             close_gripper: Boolean for gripper state
+            gripper_position: None (binary close_gripper command), or a Robotiq position request 0-255
         """
         assert self.is_alive()
         target_joints = np.array(target_joints)
@@ -280,10 +391,11 @@ class RTDEInterpolationController(mp.Process):
             'target_ee_pos': np.zeros((3,), dtype=np.float64),
             'target_ee_quat': np.zeros((4,), dtype=np.float64),
             'close_gripper': np.array([close_gripper], dtype=np.bool_),
+            'gripper_position': gripper_position_field(gripper_position),
         }
         self.input_queue.put(message)
 
-    def cartesian_osc_control(self, target_pos, target_quat, close_gripper):
+    def cartesian_osc_control(self, target_pos, target_quat, close_gripper, gripper_position=None):
         """
         Send absolute EE target for direct OSC tracking.
         
@@ -291,6 +403,7 @@ class RTDEInterpolationController(mp.Process):
             target_pos: (3,) desired EE position [x, y, z] in base frame
             target_quat: (4,) desired EE orientation as quaternion [w, x, y, z]
             close_gripper: Boolean for gripper state
+            gripper_position: None (binary close_gripper command), or a Robotiq position request 0-255
         """
         assert self.is_alive()
         target_pos = np.array(target_pos, dtype=np.float64)
@@ -304,6 +417,7 @@ class RTDEInterpolationController(mp.Process):
             'target_ee_pos': target_pos,
             'target_ee_quat': target_quat,
             'close_gripper': np.array([close_gripper], dtype=np.bool_),
+            'gripper_position': gripper_position_field(gripper_position),
         }
         self.input_queue.put(message)
 
@@ -430,7 +544,8 @@ class RTDEInterpolationController(mp.Process):
             current_target_ee_quat = init_quat
             use_cartesian_target = False
             current_gripper_close = False
-            current_gripper_state = 'open'
+            current_gripper_position = None          # Robotiq position request 0-255, or None: binary command
+            gripper_command = GripperCommander(gripper, self.gripper_speed, self.gripper_force)
 
             iter_idx = 0
             keep_running = True
@@ -459,14 +574,7 @@ class RTDEInterpolationController(mp.Process):
                         print("[RTDETorqueController] directTorque failed")
 
                 # update gripper state
-                if (current_gripper_close and
-                        current_gripper_state == 'open'):
-                    gripper.move(gripper.get_closed_position(), self.gripper_speed, self.gripper_force)
-                    current_gripper_state = 'closed'
-                elif (not current_gripper_close and
-                      current_gripper_state == 'closed'):
-                    gripper.move(gripper.get_open_position(), self.gripper_speed, self.gripper_force)
-                    current_gripper_state = 'open'
+                gripper_command.update(current_gripper_close, current_gripper_position)
 
                 # update robot state
                 state = dict()
@@ -513,6 +621,7 @@ class RTDEInterpolationController(mp.Process):
                             current_target_ee_pos, current_target_ee_quat = get_ee_pose(current_target_joints)
                             use_cartesian_target = False
                             current_gripper_close = command['close_gripper'][0] if isinstance(command['close_gripper'], np.ndarray) else command['close_gripper']
+                            current_gripper_position = requested_gripper_position(command)
                             if self.verbose:
                                 print("[RTDEOSCController] New joint target: "
                                       f"{current_target_joints}")
@@ -523,6 +632,7 @@ class RTDEInterpolationController(mp.Process):
                             target_seq += 1
                             use_cartesian_target = True
                             current_gripper_close = command['close_gripper'][0] if isinstance(command['close_gripper'], np.ndarray) else command['close_gripper']
+                            current_gripper_position = requested_gripper_position(command)
                             if self.verbose:
                                 print(f"[RTDEOSCController] Cartesian OSC: "
                                       f"target_pos={current_target_ee_pos}")
@@ -563,6 +673,8 @@ class RTDEInterpolationController(mp.Process):
 
             if 'gripper_state' in locals() and gripper_state is not None:
                 gripper_state.stop()
+            if 'gripper_command' in locals():
+                gripper_command.stop()
             if hr_log is not None:
                 errors = hr_log.close()
                 if errors:
