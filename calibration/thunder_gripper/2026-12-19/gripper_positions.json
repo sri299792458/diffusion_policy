@@ -1,0 +1,51 @@
+[
+ {
+  "start": 3,
+  "request": 50,
+  "stopped_at": 50,
+  "settled_ms": 226,
+  "position_update_ms": 50.1
+ },
+ {
+  "start": 50,
+  "request": 92,
+  "stopped_at": 92,
+  "settled_ms": 174,
+  "position_update_ms": 50.0
+ },
+ {
+  "start": 92,
+  "request": 150,
+  "stopped_at": 150,
+  "settled_ms": 223,
+  "position_update_ms": 50.0
+ },
+ {
+  "start": 150,
+  "request": 92,
+  "stopped_at": 92,
+  "settled_ms": 271,
+  "position_update_ms": 50.0
+ },
+ {
+  "start": 92,
+  "request": 30,
+  "stopped_at": 30,
+  "settled_ms": 270,
+  "position_update_ms": 49.9
+ },
+ {
+  "start": 30,
+  "request": 120,
+  "stopped_at": 120,
+  "settled_ms": 319,
+  "position_update_ms": 50.1
+ },
+ {
+  "start": 120,
+  "request": 3,
+  "stopped_at": 3,
+  "settled_ms": 418,
+  "position_update_ms": 50.0
+ }
+]
