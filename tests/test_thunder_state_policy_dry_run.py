@@ -244,6 +244,13 @@ class DryRunTests(unittest.TestCase):
                 np.testing.assert_allclose(log['action'][t], policy(obs), atol=1e-9)
                 np.testing.assert_array_equal(log['executed_action'][t], log['action'][t])
                 tpos, tquat = SM.wrist_frame_target(wpos, wquat, log['action'][t, :6] * SM.ARM_SCALE)
+                # grasp hold (SM.GraspHold): from the step the request first passes cube contact until contact, reopening or
+                # timeout, the wrist pose of that first step is sent instead of the policy's target (the fake gripper never
+                # reports contact, so a policy that closes here holds until the timeout)
+                if log['grasp_hold'][t]:
+                    if t == 0 or not log['grasp_hold'][t - 1]:
+                        hold_pose = (wpos, wquat)
+                    tpos, tquat = hold_pose
                 np.testing.assert_allclose(sent[t]['actions'][0, :3], tpos, atol=1e-12)
                 np.testing.assert_allclose(kin.axis_angle_to_quat(sent[t]['actions'][0, 3:6]), tquat, atol=1e-9)
                 finger, request = command.request(log['action'][t, 6])
