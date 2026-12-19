@@ -364,6 +364,25 @@ class GripperActionTests(unittest.TestCase):
         self.assertFalse(self.command.grips_cube(self.command.request(contact_raw + 0.05)[1]))
         self.assertTrue(self.command.grips_cube(self.command.request(contact_raw - 0.05)[1]))
 
+    def test_contact_open_close_execution(self):
+        """contact_open_close: only fully open (0) or fully closed (255) requests; closed exactly when the trained finger
+        target is past the 60 mm cube's contact angle (raw < 0.2968 for open 0 / closed 0.8203)."""
+        cmd = SM.GripperCommand(self.gmap, self.command.open_rad, self.command.closed_rad, self.command.mode,
+                                execute='contact_open_close')
+        for raw in np.linspace(-3.0, 3.0, 6001):
+            closed = self.command.finger_target(raw) > self.gmap.finger[1]
+            target, request = cmd.request(raw)
+            self.assertEqual(request, 255 if closed else 0)
+            self.assertEqual(target, cmd.closed_rad if closed else cmd.open_rad)
+            self.assertEqual(cmd.finger_target(raw), target)
+            self.assertEqual(cmd.grips_cube(request), closed)
+        switch = 1 - 2 * (self.gmap.finger[1] - cmd.open_rad) / (cmd.closed_rad - cmd.open_rad)
+        self.assertAlmostEqual(switch, 0.2968, places=3)
+        self.assertEqual(cmd.request(switch - 1e-6)[1], 255)
+        self.assertEqual(cmd.request(switch + 1e-6)[1], 0)
+        with self.assertRaises(ValueError):
+            SM.GripperCommand(self.gmap, 0.0, 0.82, 'continuous', execute='half')
+
     def test_binary_checkpoints_switch_at_zero(self):
         binary = SM.GripperCommand(self.gmap, 0.0, 0.82, 'binary')
         self.assertEqual(binary.request(0.3)[1], 0)

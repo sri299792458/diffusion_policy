@@ -26,6 +26,11 @@ Action: 7 raw numbers, not squashed or clipped by the policy.
     to 0.05 m / 0.3 rad in every control loop; RTDEInterpolationController does the same with its defaults.
   gripper (1): finger_joint target = open + (closed - open) * clamp((1 - a) / 2, 0, 1), open 0 rad, closed 0.8203 rad:
       a >= +1 fully open, a <= -1 fully closed, linear in between (checkpoints with gripper_mode "binary": a < 0 closes).
+    Execution on the robot (GripperCommand execute): "as_trained" sends that target; "contact_open_close" sends only fully
+    closed or fully open: closed exactly when the trained target is past the angle where the fingers meet the 60 mm cube
+    (0.2884 rad; raw a < 0.2968 for open 0 / closed 0.8203). The policy still receives its raw action as the previous action.
+    Simulator check of r311_box_succopen_c15900/model_019000.pt (4,096 held-out episodes): stack standing with the gripper open
+    at the end 0.874 with contact_open_close vs 0.880 as trained (a cut at a = 0 instead: 0.856).
 """
 from __future__ import annotations
 
@@ -133,18 +138,33 @@ class GripperCommand:
     closed empty), with the two ends sent as 0 and 255 like the binary commands of the R214 path. Not verified on
     hardware: that the Robotiq stops at an intermediate request where this map says (README_ur5e.md)."""
 
-    def __init__(self, gmap, open_rad, closed_rad, mode="continuous"):
+    EXECUTE = ("as_trained", "contact_open_close")
+
+    def __init__(self, gmap, open_rad, closed_rad, mode="continuous", execute="as_trained"):
+        if execute not in self.EXECUTE:
+            raise ValueError(f"unknown gripper execution {execute!r} (expected one of {self.EXECUTE})")
         self.positions = np.asarray(gmap.real, dtype=float)          # measured Robotiq positions at the anchors
         self.fingers = np.asarray(gmap.finger, dtype=float)          # sim finger_joint at the same states
         self.open_rad, self.closed_rad, self.mode = float(open_rad), float(closed_rad), mode
+        self.execute = execute
         self.cube_contact_position = float(self.positions[1])        # the fingers reach the 60 mm cube here
+        self.cube_contact_rad = float(self.fingers[1])               # finger_joint at that state (0.2884 rad)
+
+    def fraction_closed(self, raw):
+        """Executed fraction of the way from open to closed: the trained map, or with contact_open_close 1 when the
+        trained target is past cube contact and 0 otherwise."""
+        fraction = gripper_fraction_closed(raw, self.mode)
+        if self.execute == "contact_open_close":
+            trained = self.open_rad + (self.closed_rad - self.open_rad) * fraction
+            fraction = 1.0 if trained > self.cube_contact_rad else 0.0
+        return fraction
 
     def finger_target(self, raw):
-        return self.open_rad + (self.closed_rad - self.open_rad) * gripper_fraction_closed(raw, self.mode)
+        return self.open_rad + (self.closed_rad - self.open_rad) * self.fraction_closed(raw)
 
     def request(self, raw):
         """(finger_joint target in rad, Robotiq position request 0-255) for a raw gripper action."""
-        fraction = gripper_fraction_closed(raw, self.mode)
+        fraction = self.fraction_closed(raw)
         target = self.open_rad + (self.closed_rad - self.open_rad) * fraction
         if fraction <= 0.0:
             return target, 0

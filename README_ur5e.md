@@ -154,6 +154,16 @@ Because the delta is given in the wrist's own frame, the target is the same whet
 base_link (as here: calibrated FK of the joint angles) or in the UR controller's Base frame (base_link turned 180 deg
 about z); in Base the same displacement has x and y negated.
 
+`--supermimic_gripper contact_open_close` sends only fully closed (255) or fully open (0): closed exactly when the trained
+finger target is past the angle where the fingers meet the 60 mm cube (0.2884 rad, raw a < 0.2968); the policy still gets its
+raw action as the previous action. The default `as_trained` sends the trained target. Simulator check of
+`r311_box_succopen_c15900/model_019000.pt` (4,096 held-out episodes, level cube; stacked at some step / stack standing with the
+gripper open at the end): as trained 0.908 / 0.880, contact_open_close 0.908 / 0.874, a cut at a = 0 instead 0.894 / 0.856.
+The training gripper had to be continuous for SuperMimic to learn (a binary switch gave the gripper no gradient); the
+policy does not need in-between commands to run. It does switch more often than R214: with contact_open_close the command
+changes between open and closed 9 times per episode (median; p90 25; 7.5% of steps) against R214's 3 (p90 11; 3.4%), and
+the real Robotiq is slower than the simulated finger (R277: 0.735 rad/s), so the effect on the robot is not known.
+
 ### What the real system must supply that R214 did not need
 
 - The table top height along world up, measured from the base_link origin, and world up in base_link, as policy inputs.

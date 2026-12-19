@@ -205,13 +205,17 @@ class CubeDetectionThread:
               help='Policy interface: r214 (the packaged R214 PPO policy) or supermimic (needs --checkpoint).')
 @click.option('--checkpoint', default=None,
               help='SuperMimic policy: a training checkpoint (.pt, read with torch) or a supermimic.export_policy .npz.')
+@click.option('--supermimic_gripper', default='as_trained', type=click.Choice(list(SM.GripperCommand.EXECUTE)),
+              help='SuperMimic gripper execution: as_trained (the checkpoint\'s map; continuous: a Robotiq position request '
+                   'per step) or contact_open_close (only fully closed / fully open: closed when the trained target is past '
+                   'cube contact). See supermimic.py.')
 @click.option('--fast_detect/--full_frame_detect', default=True,
               help='fast_detect: one tag search per frame for both cubes, in windows around their last measured poses '
                    '(thunder_state_policy/fast_detect.py). full_frame_detect: October 9 behaviour, each cube searches '
                    'the whole frame.')
 def main(output, robot_ip, camera_transform, camera_transform_frame, l515_serial, resolution, init_joints,
          max_duration, frequency, gripper_speed, grasp_hold_s, stack_stop_mm, high_rate_log, any_face_up,
-         policy_kind, checkpoint, fast_detect):
+         policy_kind, checkpoint, supermimic_gripper, fast_detect):
     import aprilcube
     m = R.load_manifest()
     gmap = R.GripperMap(m)
@@ -221,10 +225,13 @@ def main(output, robot_ip, camera_transform, camera_transform_frame, l515_serial
             raise click.UsageError('--policy supermimic needs --checkpoint')
         sm = SM.load_policy(checkpoint)
         act, scale = sm, sm.scale
-        gripper_command = SM.GripperCommand(gmap, sm.gripper_open_rad, sm.gripper_closed_rad, sm.gripper_mode)
+        gripper_command = SM.GripperCommand(gmap, sm.gripper_open_rad, sm.gripper_closed_rad, sm.gripper_mode,
+                                            execute=supermimic_gripper)
     else:
         if checkpoint:
             raise click.UsageError('--checkpoint is only used with --policy supermimic')
+        if supermimic_gripper != 'as_trained':
+            raise click.UsageError('--supermimic_gripper is only used with --policy supermimic')
         act = R.load_policy(m)
         scale = np.asarray(m['training']['arm_action_scale'], dtype=float)
     calibration = R.load_calibration()
@@ -243,7 +250,8 @@ def main(output, robot_ip, camera_transform, camera_transform_frame, l515_serial
         if abs(frequency - 1 / SM.POLICY_DT) > 1e-6:
             raise click.UsageError(f"SuperMimic policies run at {1 / SM.POLICY_DT:g} Hz, not {frequency:g}")
         print(f"SuperMimic policy {sm.source.get('checkpoint')} (iteration {sm.source.get('iteration')}): wrist-frame "
-              f"action scale {scale}, gripper {sm.gripper_mode}, table top {table_height:+.4f} m along up")
+              f"action scale {scale}, gripper {sm.gripper_mode} executed {supermimic_gripper}, "
+              f"table top {table_height:+.4f} m along up")
     print(f"L515 color {width}x{height}: {l515.model}, distortion {np.round(dist_coeffs, 4).tolist()}")
 
     output = pathlib.Path(output)
@@ -324,7 +332,8 @@ def main(output, robot_ip, camera_transform, camera_transform_frame, l515_serial
                 code=code_version())
             if sm is not None:
                 run_meta.update(policy='supermimic', policy_source=sm.source, action_frame='wrist_3_link',
-                                gripper_mode=sm.gripper_mode, table_height=table_height, world_up=up.tolist())
+                                gripper_mode=sm.gripper_mode, gripper_execute=supermimic_gripper,
+                                table_height=table_height, world_up=up.tolist())
             print('Ready!')
 
             def current_pose_action(close):

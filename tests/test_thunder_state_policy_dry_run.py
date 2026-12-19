@@ -218,7 +218,23 @@ class DryRunTests(unittest.TestCase):
 
     @unittest.skipUnless(CHECKPOINT.is_file(), f"policy file {CHECKPOINT} not available")
     def test_supermimic_loop(self):
-        env, log, result = run_script(NEW, ['--policy', 'supermimic', '--checkpoint', str(CHECKPOINT), '--full_frame_detect'])
+        self.check_supermimic_loop('as_trained')
+
+    @unittest.skipUnless(CHECKPOINT.is_file(), f"policy file {CHECKPOINT} not available")
+    def test_supermimic_loop_contact_open_close(self):
+        log = self.check_supermimic_loop('contact_open_close')
+        self.assertTrue(set(np.asarray(log['gripper_request']).tolist()) <= {0, 255})
+
+    def test_supermimic_gripper_needs_supermimic(self):
+        _, _, result = run_script(NEW, ['--supermimic_gripper', 'contact_open_close', '--full_frame_detect'])
+        self.assertNotEqual(result.exit_code, 0)
+        self.assertIn('--supermimic_gripper', result.output)
+
+    def check_supermimic_loop(self, execute):
+        args = ['--policy', 'supermimic', '--checkpoint', str(CHECKPOINT), '--full_frame_detect']
+        if execute != 'as_trained':
+            args += ['--supermimic_gripper', execute]
+        env, log, result = run_script(NEW, args)
         self.assertEqual(result.exit_code, 0, result.output)
         steps = STEPS
         self.assertEqual(log['obs'].shape, (steps, SM.OBS_DIM))
@@ -226,10 +242,12 @@ class DryRunTests(unittest.TestCase):
         self.assertEqual(meta['policy'], 'supermimic')
         self.assertEqual(meta['action_scale'], list(SM.ARM_SCALE))
         self.assertEqual(len(meta['policy_sha256']), 64)
+        self.assertEqual(meta['gripper_execute'], execute)
         manifest = R.load_manifest()
         gmap = R.GripperMap(manifest)
         policy = SM.load_policy(CHECKPOINT)
-        command = SM.GripperCommand(gmap, policy.gripper_open_rad, policy.gripper_closed_rad, policy.gripper_mode)
+        command = SM.GripperCommand(gmap, policy.gripper_open_rad, policy.gripper_closed_rad, policy.gripper_mode,
+                                    execute=execute)
         saved = (kin.CALIBRATED_JOINTS, kin.LINK_INERTIAS)
         try:
             from diffusion_policy.real_world.rtde_interpolation_controller import install_kinematics_calibration
@@ -271,6 +289,7 @@ class DryRunTests(unittest.TestCase):
             self.assertEqual(env.direct[0]['gripper_position'], log['gripper_request'][-1])
         finally:
             kin.CALIBRATED_JOINTS, kin.LINK_INERTIAS = saved
+        return log
 
     def test_supermimic_needs_a_checkpoint(self):
         _, _, result = run_script(NEW, ['--policy', 'supermimic'])
