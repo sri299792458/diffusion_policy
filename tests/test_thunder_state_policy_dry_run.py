@@ -193,7 +193,9 @@ def load_base_script():
 @unittest.skipIf(IMPORT_ERROR is not None, f"eval_state_policy cannot be imported here: {IMPORT_ERROR}")
 class DryRunTests(unittest.TestCase):
     def test_r214_commands_are_those_of_the_base_commit(self):
-        new_env, new_log, new_result = run_script(NEW, [])
+        # --full_frame_detect: the base commit's detection (the fake detectors have no AprilCube internals for the shared
+        # windowed search; fast_detect.py has its own tests in test_thunder_fast_detect.py)
+        new_env, new_log, new_result = run_script(NEW, ['--full_frame_detect'])
         self.assertEqual(new_result.exit_code, 0, new_result.output)
         old_env, old_log, old_result = run_script(load_base_script(), [])
         self.assertEqual(old_result.exit_code, 0, old_result.output)
@@ -209,13 +211,14 @@ class DryRunTests(unittest.TestCase):
             np.testing.assert_array_equal(new_log[key], old_log[key])
         self.assertEqual(sorted(new_log), sorted(old_log))                      # same log fields
         new_meta, old_meta = json.loads(str(new_log['meta'])), json.loads(str(old_log['meta']))
+        self.assertIsNone(new_meta.pop('fast_detect'))                          # new run-meta field (None: full-frame search)
         self.assertEqual(sorted(new_meta), sorted(old_meta))
         self.assertEqual(new_meta['policy_sha256'], old_meta['policy_sha256'])
         self.assertEqual(new_meta['action_scale'], [0.02, 0.02, 0.02, 0.02, 0.2, 0.02])
 
     @unittest.skipUnless(CHECKPOINT.is_file(), f"policy file {CHECKPOINT} not available")
     def test_supermimic_loop(self):
-        env, log, result = run_script(NEW, ['--policy', 'supermimic', '--checkpoint', str(CHECKPOINT)])
+        env, log, result = run_script(NEW, ['--policy', 'supermimic', '--checkpoint', str(CHECKPOINT), '--full_frame_detect'])
         self.assertEqual(result.exit_code, 0, result.output)
         steps = STEPS
         self.assertEqual(log['obs'].shape, (steps, SM.OBS_DIM))

@@ -16,12 +16,14 @@ same action timing, the same stuck-detection macro and keys. Differences, each r
   - Robot settings passed to the controller: Thunder's kinematic calibration and payload, gripper speed 128 / force 0.
   - The gripper is closed (holding the start pose) before each episode: R214's Reaching starts have it closed.
   - No SpaceMouse (not used by the policy loop) and no extra camera-view video (RealEnv still records the L515 video).
-  - Cube detection runs in a background thread on each new L515 frame (AprilCube takes ~45 ms per cube at 1280x720), with
-    the L515's distortion coefficients and OpenCV's default thread count; each policy step uses the newest result, which
-    carries its frame time and the wrist pose at that time. Inline and with cv2.setNumThreads(1) a step took ~300 ms.
+  - Cube detection runs in a background thread on each new L515 frame, with the L515's distortion coefficients and
+    OpenCV's default thread count; each policy step uses the newest result, which carries its frame time and the wrist
+    pose at that time. Inline and with cv2.setNumThreads(1) a step took ~300 ms. With --fast_detect (default) the tag
+    search runs once per frame for both cubes, in windows around their last measured poses (fast_detect.py; October 9
+    recordings replayed on zeus: median ~10-70 ms per frame instead of ~115-370 ms); --full_frame_detect restores the
+    October 9 behaviour (each cube's detector searches the whole 1280x720 frame, ~45-70 ms per cube).
   - While the gripper holds the carried cube, only the bottom cube is detected: the held cube's pose comes from the
-    grasp (CubeEstimator), and skipping its detector halves the detection time (~80 instead of ~160 ms per frame here;
-    ~350 ms more when the held cube shows no tag).
+    grasp (CubeEstimator), and its detector is skipped (with --full_frame_detect this halves the detection time).
   - OpenCV's X11 helper libraries are loaded before PyAV (see share_opencv_x11_libs_with_pyav): with the pip wheels,
     importing av otherwise makes cv2.imshow hang.
   - Grasp hold (--grasp_hold_s, r214.GraspHold): after a close command the arm holds the close pose until the gripper
@@ -91,6 +93,7 @@ from diffusion_policy.real_world.rtde_interpolation_controller import install_ki
 from diffusion_policy.real_world.ur5e_kinematics import get_ee_pose, quat_to_axis_angle, apply_delta_pose
 from diffusion_policy.real_world.thunder_state_policy import frames as F
 from diffusion_policy.real_world.thunder_state_policy import obs as O
+from diffusion_policy.real_world.thunder_state_policy import fast_detect as FD
 from diffusion_policy.real_world.thunder_state_policy import r214 as R
 from diffusion_policy.real_world.thunder_state_policy import supermimic as SM
 
@@ -202,9 +205,13 @@ class CubeDetectionThread:
               help='Policy interface: r214 (the packaged R214 PPO policy) or supermimic (needs --checkpoint).')
 @click.option('--checkpoint', default=None,
               help='SuperMimic policy: a training checkpoint (.pt, read with torch) or a supermimic.export_policy .npz.')
+@click.option('--fast_detect/--full_frame_detect', default=True,
+              help='fast_detect: one tag search per frame for both cubes, in windows around their last measured poses '
+                   '(thunder_state_policy/fast_detect.py). full_frame_detect: October 9 behaviour, each cube searches '
+                   'the whole frame.')
 def main(output, robot_ip, camera_transform, camera_transform_frame, l515_serial, resolution, init_joints,
          max_duration, frequency, gripper_speed, grasp_hold_s, stack_stop_mm, high_rate_log, any_face_up,
-         policy_kind, checkpoint):
+         policy_kind, checkpoint, fast_detect):
     import aprilcube
     m = R.load_manifest()
     gmap = R.GripperMap(m)
@@ -296,7 +303,8 @@ def main(output, robot_ip, camera_transform, camera_transform_frame, l515_serial
             detectors = {name: aprilcube.detector(str(pkg / m['cubes'][f'{name}_detector']), intrinsics,
                                                   dist_coeffs=dist_coeffs)
                          for name in ('receptive', 'insertive')}
-            estimator = R.CubeEstimator(T_base_camera, detectors, up, table_height, any_face_up=any_face_up)
+            search = FD.SharedTagSearch(detectors) if fast_detect else None
+            estimator = R.CubeEstimator(T_base_camera, detectors, up, table_height, any_face_up=any_face_up, search=search)
             run_meta = dict(
                 l515_serial=l515_serial, resolution=[width, height], camera_matrix=K.tolist(),
                 dist_coeffs=dist_coeffs.tolist(), camera_transform=str(camera_transform),
@@ -304,7 +312,11 @@ def main(output, robot_ip, camera_transform, camera_transform_frame, l515_serial
                 frequency=frequency, action_scale=scale.tolist(),
                 policy_sha256=m['policy']['sha256'] if sm is None else sm.source.get('sha256'),
                 gripper=dict(speed=gripper_speed, force=0), grasp_hold_s=grasp_hold_s, any_face_up=any_face_up,
-                stack_stop_mm=stack_stop_mm, high_rate_log_dir=None if high_rate_dir is None else str(high_rate_dir),
+                stack_stop_mm=stack_stop_mm, fast_detect=None if search is None else dict(
+                    min_margin_px=search.MIN_MARGIN_PX, rel_margin=search.REL_MARGIN,
+                    missed_margin_scale=search.MISSED_MARGIN_SCALE, fallback_margin_scale=search.FALLBACK_MARGIN_SCALE,
+                    stale_s=search.STALE_S),
+                high_rate_log_dir=None if high_rate_dir is None else str(high_rate_dir),
                 start_joints=R.START_JOINTS, init_joints=init_joints, max_duration=max_duration,
                 controller=dict(kp=np.diag(env.robot.osc_Kp).tolist(), kd=np.diag(env.robot.osc_Kd).tolist(),
                                 error_clip_pos_m=env.robot.osc_error_delta_pos,

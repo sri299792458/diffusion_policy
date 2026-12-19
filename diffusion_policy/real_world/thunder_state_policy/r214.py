@@ -118,9 +118,10 @@ class CubeEstimator:
     HELD_AGREE_M = 0.015                      # in-hand detection vs the rigidly carried pose (in-hand readings were off
     CUBE_SIZE_M = 0.06                        # by 18-35 mm while the grasp itself held; see the October 9 run)
 
-    def __init__(self, T_base_camera, detectors, up, table_height, any_face_up=True):
+    def __init__(self, T_base_camera, detectors, up, table_height, any_face_up=True, search=None):
         self.T_base_camera = T_base_camera
         self.detectors = detectors            # {"receptive": aprilcube detector, "insertive": ...}
+        self.search = search                  # fast_detect.SharedTagSearch over these detectors, or None (whole-frame searches)
         self.up = np.asarray(up, dtype=float)
         self.table_height = float(table_height)   # table top along up (base_link)
         self.any_face_up = any_face_up        # False: the carried cube keeps its tag faces (training's goal: tag +Z up)
@@ -241,8 +242,11 @@ class CubeEstimator:
     def detect(self, image_bgr, timestamp, skip=()):
         """Measured cube poses {cube: (T_base_cube, n_tags, reprojection px)} in this frame. Every detector result, used or
         not (no tags, Kalman prediction only), is kept in self.last_raw for the episode log. Cubes in skip are not
-        searched for (the held cube); a detector that skipped frames starts its next frame from scratch."""
-        out, self.last_raw = {}, {}
+        searched for (the held cube); a detector that skipped frames starts its next frame from scratch. With a
+        SharedTagSearch, the tag search runs once for all searched cubes (self.last_raw["search"]: windows, pixels)."""
+        out, self.last_raw, results = {}, {}, {}
+        if self.search is not None:
+            self.search.begin_frame([n for n in self.detectors if n not in skip], timestamp)
         for name, det in self.detectors.items():
             if name in skip:
                 self.skipped.add(name)
@@ -252,6 +256,7 @@ class CubeEstimator:
                 forget_track(det)
                 self.skipped.discard(name)
             res = det.process_frame(image_bgr, timestamp=timestamp)
+            results[name] = res
             T_base = None
             if res["success"] and res["T"] is not None:
                 T_cam = np.array(res["T"], dtype=float)
@@ -265,6 +270,10 @@ class CubeEstimator:
                 reproj_px=float(res["reproj_error"]) if res.get("reproj_error") is not None else float("nan"),
                 tag_ids=[int(d[0]) for d in res.get("detections") or []],
                 corners_px=[np.asarray(d[1], dtype=float).reshape(4, 2) for d in res.get("detections") or []])
+        if self.search is not None:
+            self.search.end_frame(results)
+            last = self.search.last
+            self.last_raw["search"] = dict(windows=last["windows"], pixels=last["pixels"], fallbacks=len(last["fallback"]))
         return out
 
     def stack_offset(self):
@@ -420,6 +429,11 @@ def frame_log_arrays(frames, max_tags=6):
         out[f"frame_{name}_T_base"] = T
         out[f"frame_{name}_tag_ids"] = ids
         out[f"frame_{name}_corners_px"] = corners
+    search = [f["raw"].get("search") for f in frames]
+    if any(s is not None for s in search):                 # SharedTagSearch (fast_detect.py)
+        out["frame_search_whole"] = np.array([s is not None and s["windows"] is None for s in search], dtype=bool)
+        out["frame_search_pixels"] = np.array([s["pixels"] if s else 0 for s in search], dtype=int)
+        out["frame_search_fallbacks"] = np.array([s["fallbacks"] if s else 0 for s in search], dtype=int)
     return out
 
 
